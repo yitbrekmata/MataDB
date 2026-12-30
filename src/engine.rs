@@ -1,4 +1,4 @@
-use std::io::{SeekFrom, Read, Write, Seek, Result};
+use std::io::{SeekFrom, Read, Write, Seek, Result, Error, ErrorKind};
 use std::fs::{File, OpenOptions};
 
 const PAGE_SIZE: usize = 4096; 
@@ -10,7 +10,7 @@ pub struct DiskManager{
 
 impl DiskManager{
     pub fn new(filename : &str) -> Result<Self>{
-        let file = OpenOptions::new().read(true).write(true).append(true).open(filename)?;
+        let file = OpenOptions::new().create(true).read(true).write(true).open(filename)?;
         Ok(Self{file: file})
     }
 
@@ -22,7 +22,10 @@ impl DiskManager{
         
         let mut bytes = 0; 
         while bytes < PAGE_SIZE{
-            let n = self.file.read(&mut buffer)?; 
+            let n = self.file.read(&mut buffer[bytes..])?; 
+            if n == 0{
+                return Err(Error::from(ErrorKind::UnexpectedEof)); 
+            }
             bytes += n as usize;
         }
         
@@ -35,7 +38,10 @@ impl DiskManager{
 
         let mut bytes = 0;
         while bytes < PAGE_SIZE{
-            let n = self.file.write(page)?; 
+            let n = self.file.write(&page[bytes..])?; 
+            if n == 0{
+                return Err(Error::from(ErrorKind::WriteZero));
+            }
             bytes += n as usize;
         }
 
@@ -47,13 +53,13 @@ impl DiskManager{
 #[cfg(test)]
 mod disk_manager_tests{
     use super::*; 
-
+    
     #[test]
     fn reads_correct_page(){
 
         let mut page: [u8; 4096] = [5; PAGE_SIZE];
         {
-            let mut file = OpenOptions::new().write(true).open("disk_manager.txt").unwrap();
+            let mut file = OpenOptions::new().create(true).write(true).open("disk_manager.txt").unwrap();
             file.write(&mut page);
             file.flush(); 
         }
@@ -72,7 +78,7 @@ mod disk_manager_tests{
             manager.write_page(&mut page, 0).unwrap(); 
         }
 
-        let mut file = File::open("disk_manager.txt").unwrap(); 
+        let mut file = OpenOptions::new().create(true).read(true).write(true).open("disk_manager.txt").unwrap(); 
         let mut buf = [0; PAGE_SIZE];
         file.read(&mut buf).unwrap();
         
