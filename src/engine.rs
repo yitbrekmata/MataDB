@@ -3,7 +3,7 @@ use std::io::{SeekFrom, Read, Write, Seek, Result, Error, ErrorKind};
 use std::fs::{File, OpenOptions};
 use std::ops::{Drop};
 use std::rc::Rc;
-use std::cell::RefCell;
+use std::cell::{Ref, RefCell, RefMut};
 const PAGE_SIZE: usize = 4096; 
 const POOL_CAPACITY: usize = 32; 
 const DB_FILENAME: &str = "database.txt";
@@ -93,7 +93,7 @@ impl FifoAlgorithm{
         self.list.insert(0, entry);
     }
 
-    pub fn evict(&mut self, pool : &[Rc<RefCell<PoolElement>>]) -> Option<usize>{
+    pub fn evict(&mut self, pool : &[Rc<PoolElement>]) -> Option<usize>{
         for i in 0..self.list.len(){
             let index = self.list[i]; 
             if Rc::strong_count(&pool[index]) == 1{
@@ -106,51 +106,62 @@ impl FifoAlgorithm{
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Clone, Debug)]
 struct PoolElement{
-    pub page: Page, 
+    page: RefCell<Page>, 
     page_id: u64,
-    dirty: bool
+    dirty: RefCell<bool>
 }
 
 impl PoolElement{
-    pub fn new() -> Self{
-        Self { page: [0; PAGE_SIZE], page_id: 0, dirty: false}
+    pub fn new(page: Page, page_id: u64) -> Self{
+        Self { page: RefCell::new(page), page_id: page_id, dirty: RefCell::new(false)}
+    }
+
+    pub fn read(&self) -> Ref<'_, Page>{
+        self.page.borrow()
+    }
+
+    pub fn write(&self) -> RefMut<'_, Page>{
+        let mut dirty = self.dirty.borrow_mut(); 
+        *dirty = true;  
+        self.page.borrow_mut()
     }
 }
 
 struct BufferPoolManager{
-    pool: [Rc<RefCell<PoolElement>>; POOL_CAPACITY],
+    pool: [Rc<PoolElement>; POOL_CAPACITY],
     disk_manager: DiskManager,
     pool_map: HashMap<u64, usize>,
     pool_fsm: HashSet<usize>,
-    eviction_algorithm: FifoAlgorithm
+    eviction_algorithm: FifoAlgorithm,
+    filename: String
 }
 
 impl BufferPoolManager{   
-    pub fn new() -> Self{
+    pub fn new(filename: &str) -> Self{
         Self { 
-            pool: std::array::from_fn(|_| Rc::new(RefCell::new(PoolElement::new()))), 
+            pool: std::array::from_fn(|_| Rc::new(PoolElement::new([0; PAGE_SIZE], 0))), 
             pool_map: HashMap::new(),
             pool_fsm: (0..POOL_CAPACITY).collect(),
-            disk_manager: DiskManager::new(DB_FILENAME).unwrap(), 
-            eviction_algorithm: FifoAlgorithm { list: Vec::new() }
+            disk_manager: DiskManager::new(filename).unwrap(), 
+            eviction_algorithm: FifoAlgorithm { list: Vec::new() },
+            filename: String::from(filename)
         }
     }
 
-    pub fn fetch_page(&mut self, page_id: u64) -> Result<Rc<RefCell<PoolElement>>>{
+    pub fn fetch_page(&mut self, page_id: u64) -> Result<Rc<PoolElement>>{
         if self.pool_map.contains_key(&page_id){
             let pool_index = *self.pool_map.get(&page_id).unwrap(); 
-            
-            return Ok(Rc::clone(&self.pool[pool_index]));
+            return Ok(self.pool[pool_index].clone());
         }
 
         if self.pool_map.len() < POOL_CAPACITY{
             let page = self.disk_manager.read_page(page_id)?; 
 
-            // find free space in cache, place page there
             let pool_index = *self.pool_fsm.iter().next().unwrap(); 
-            self.pool[pool_index] = Rc::new(RefCell::new(PoolElement{page: page, page_id : page_id, dirty: false})); 
+            self.pool[pool_index] = Rc::new(PoolElement::new(page, page_id)); 
+
             self.eviction_algorithm.enter_cache(pool_index);
 
             self.pool_map.insert(page_id, pool_index);
@@ -167,27 +178,23 @@ impl BufferPoolManager{
         }; 
 
         {
-            let mut evicted_page = self.pool[evicted_index].borrow_mut(); 
+            let mut evicted_page = &mut self.pool[evicted_index]; 
             let page_id = evicted_page.page_id; 
 
-            if evicted_page.dirty{
-                self.disk_manager.write_page(&mut evicted_page.page, page_id)?;
+            if *evicted_page.dirty.borrow(){
+                self.disk_manager.write_page(&mut evicted_page.write(), page_id)?;
             }
 
             self.pool_map.remove(&evicted_page.page_id);
         }
         // Insert new page 
         let new_page = self.disk_manager.read_page(page_id)?; 
-        self.pool[evicted_index] = Rc::new(RefCell::new(PoolElement{page: new_page, page_id: page_id, dirty: false})); 
+        self.pool[evicted_index] = Rc::new(PoolElement::new(new_page, page_id)); 
+        
         self.eviction_algorithm.enter_cache(evicted_index);
-
         self.pool_map.insert(page_id, evicted_index); 
 
         return Ok(self.pool[evicted_index].clone());
-    }
-
-    pub fn fetch_page_mut(&mut self, page_id: u64) -> Result<&mut Page>{
-        todo!()
     }
 }
 
@@ -376,23 +383,44 @@ mod buffer_pool_tests{
         }
     }
 
+    fn init(test_name: &str) -> (File, BufferPoolManager){
+        let filename = std::env::temp_dir().join(format!(
+            "{}-{}.db",
+            test_name,
+            std::process::id()
+        ));
+
+        let file = OpenOptions::new().create(true).write(true).append(true).open(&filename).unwrap();
+        let bpm = BufferPoolManager::new(&filename.to_str().unwrap()); 
+        (file, bpm)
+    }
+
+    fn cleanup(test_name: &str){
+        let filename = std::env::temp_dir().join(format!(
+            "{}-{}.db",
+            test_name,
+            std::process::id()
+        ));
+
+        fs::remove_file(filename); 
+    }
+
     #[test]
     fn fetch_correct_page(){
+        let (mut file, mut buf_pool_manager) = init("fetch_correct_page"); 
+        
         let mut expected: [u8; PAGE_SIZE] = [2; PAGE_SIZE];
-        let mut file = OpenOptions::new().create(true).write(true).open(DB_FILENAME).unwrap();
-
         file.write_all(&mut expected); 
-
-        let mut buf_pool_manager = BufferPoolManager::new(); 
+        
         let actual = buf_pool_manager.fetch_page(0).unwrap();
-
-        assert_eq!(expected, actual.borrow().page);
+        assert_eq!(expected, *actual.read());
+        cleanup("fetch_correct_page"); 
     }
 
     #[test]
     fn fetch_multiple_correct_page(){
+        let (mut file, mut buffer_pool_manager) = init("fetch_multiple_correct_page");
         let mut page : [u8; PAGE_SIZE] = [0; PAGE_SIZE];
-        let mut file = OpenOptions::new().create(true).write(true).append(true).open(DB_FILENAME).unwrap(); 
 
         for i in 0..=255{
             page[0] = i; 
@@ -400,21 +428,22 @@ mod buffer_pool_tests{
         }
 
         // Randomly fetch pages
-        let mut buffer_pool_manager = BufferPoolManager::new(); 
         let mut page_ids: Vec<u64> = (0..=255).collect(); 
         shuffle_page_ids(&mut page_ids);
 
         for id in page_ids{
             page[0] = id as u8;
-            let actual = buffer_pool_manager.fetch_page(id).unwrap().borrow().page; 
+            let actual = *buffer_pool_manager.fetch_page(id).unwrap().read();
             assert_eq!(page, actual); 
         }
+
+        cleanup("fetch_multiple_correct_page");
     }
 
     #[test]
     fn test_overflow_pool(){
+        let (mut file, mut buffer_pool_manager) = init("test_overflow_pool");
         let mut page: [u8; PAGE_SIZE] = [0; PAGE_SIZE]; 
-        let mut file = OpenOptions::new().create(true).write(true).append(true).open(DB_FILENAME).unwrap(); 
     
         for i in 0..=255{
             page[0] = i as u8; 
@@ -422,7 +451,6 @@ mod buffer_pool_tests{
         }
 
         // Randomly fetch pages
-        let mut buffer_pool_manager = BufferPoolManager::new(); 
         let mut page_ids: Vec<u64> = (0..=255).collect(); 
         shuffle_page_ids(&mut page_ids);
 
@@ -430,11 +458,12 @@ mod buffer_pool_tests{
         for id in &page_ids[0..POOL_CAPACITY]{
             page[0] = *id as u8;
             let actual = buffer_pool_manager.fetch_page(*id).unwrap(); 
-            assert_eq!(page, actual.borrow().page); 
+            assert_eq!(page, *actual.read()); 
             fetched_pages.push(actual); 
         }
 
         let err = buffer_pool_manager.fetch_page(page_ids[POOL_CAPACITY]).unwrap_err(); 
         assert_eq!(err.kind(), ErrorKind::StorageFull); 
+        cleanup("test_overflow_pool");
     }
 }
