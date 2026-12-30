@@ -78,6 +78,10 @@ impl DiskManager{
 
         Ok(())
     }
+
+    pub fn flush_buffer(&mut self){
+        self.file.flush(); 
+    }
 }
 
 struct FifoAlgorithm{
@@ -94,7 +98,7 @@ impl FifoAlgorithm{
     }
 
     pub fn evict(&mut self, pool : &[Rc<PoolElement>]) -> Option<usize>{
-        for i in 0..self.list.len(){
+        for i in (0..self.list.len()).rev(){
             let index = self.list[i]; 
             if Rc::strong_count(&pool[index]) == 1{
                 self.list.remove(i); 
@@ -151,12 +155,13 @@ impl BufferPoolManager{
     }
 
     pub fn fetch_page(&mut self, page_id: u64) -> Result<Rc<PoolElement>>{
+
         if self.pool_map.contains_key(&page_id){
             let pool_index = *self.pool_map.get(&page_id).unwrap(); 
             return Ok(self.pool[pool_index].clone());
         }
-
-        if self.pool_map.len() < POOL_CAPACITY{
+        
+        if !self.pool_fsm.is_empty(){
             let page = self.disk_manager.read_page(page_id)?; 
 
             let pool_index = *self.pool_fsm.iter().next().unwrap(); 
@@ -177,27 +182,42 @@ impl BufferPoolManager{
             None => return Err(Error::from(ErrorKind::StorageFull))
         }; 
 
+        // If this fails, nothing else should run
+        let new_page = self.disk_manager.read_page(page_id)?;
+        
         {
             let mut evicted_page = &mut self.pool[evicted_index]; 
             let page_id = evicted_page.page_id; 
 
+            // If this fails, no state has been changed yet so it's OK
             if *evicted_page.dirty.borrow(){
                 self.disk_manager.write_page(&mut evicted_page.write(), page_id)?;
+                self.disk_manager.flush_buffer();
             }
 
             self.pool_map.remove(&evicted_page.page_id);
+            self.pool_fsm.insert(evicted_index);
         }
         // Insert new page 
-        let new_page = self.disk_manager.read_page(page_id)?; 
         self.pool[evicted_index] = Rc::new(PoolElement::new(new_page, page_id)); 
         
         self.eviction_algorithm.enter_cache(evicted_index);
         self.pool_map.insert(page_id, evicted_index); 
+        self.pool_fsm.remove(&evicted_index);
 
         return Ok(self.pool[evicted_index].clone());
     }
 }
 
+impl Drop for BufferPoolManager{
+    fn drop(&mut self) {
+        for (page_id, pool_index) in self.pool_map.iter(){
+            self.disk_manager.write_page(&mut self.pool[*pool_index].write(), *page_id); 
+        }
+
+        self.disk_manager.flush_buffer();
+    }
+}
 
 // Unit tests
 #[cfg(test)]
