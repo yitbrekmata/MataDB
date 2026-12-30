@@ -81,6 +81,18 @@ mod disk_manager_tests{
 
 use super::*; 
 
+    // Test helper functions
+    fn shuffle_page_ids(page_ids: &mut [u64]){
+        use std::collections::hash_map::RandomState;
+        use std::hash::BuildHasher;
+
+        let random = RandomState::new();
+        for i in (1..page_ids.len()).rev() {
+            let j = (random.hash_one(i) % (i + 1) as u64) as usize;
+            page_ids.swap(i, j);
+        }
+    }
+
     #[test]
     fn rejects_overflowing_page_id() {
         let filename = std::env::temp_dir().join(format!(
@@ -177,9 +189,11 @@ use super::*;
         let mut page: [u8; PAGE_SIZE] = [0; PAGE_SIZE]; 
         let mut manager = DiskManager::new(filename.to_str().unwrap()).unwrap();
         
-        for i in 0..256{
-            page[0] = i as u8; 
-            manager.write_page(&mut page, i as u64);
+        let mut page_ids: Vec<u64> = (0..=255).collect();
+        shuffle_page_ids(&mut page_ids);
+        for page_id in page_ids {
+            page[0] = page_id as u8;
+            manager.write_page(&mut page, page_id).unwrap();
         }
 
         let mut file = OpenOptions::new().create(true).read(true).write(true).open(&filename).unwrap();
@@ -209,15 +223,16 @@ use super::*;
         for i in 0..256{
             page[0] = i as u8; 
             file.seek(SeekFrom::Start((i * PAGE_SIZE) as u64));
-            file.write(&mut page); 
+            file.write(&page); 
         }
 
-        let mut buf = [0; PAGE_SIZE];
         let mut manager = DiskManager::new(filename.to_str().unwrap()).unwrap();
         
-        for i in 0..256{
-            let buf = manager.read_page(i).unwrap();
-            page[0] = i as u8; 
+        let mut page_ids: Vec<u64> = (0..=255).collect();
+        shuffle_page_ids(&mut page_ids);
+        for page_id in page_ids {
+            let buf = manager.read_page(page_id).unwrap();
+            page[0] = page_id as u8;
 
             assert_eq!(page, buf);
         }
