@@ -14,35 +14,60 @@ impl DiskManager{
         Ok(Self{file: file})
     }
 
-    pub fn read_page(&mut self, page_id: usize) -> Result<Page>{
+    pub fn read_page(&mut self, page_id: u64) -> Result<Page>{
+        if page_id > u64::MAX/(PAGE_SIZE as u64) {
+            return Err(Error::from(ErrorKind::NotSeekable));
+        } 
+
         let mut buffer = [0; PAGE_SIZE];
 
-        let offset = page_id * PAGE_SIZE; 
+        let offset = page_id * (PAGE_SIZE as u64); 
         self.file.seek(SeekFrom::Start(offset as u64))?;
         
         let mut bytes = 0; 
         while bytes < PAGE_SIZE{
-            let n = self.file.read(&mut buffer[bytes..])?; 
-            if n == 0{
-                return Err(Error::from(ErrorKind::UnexpectedEof)); 
-            }
-            bytes += n as usize;
+            match self.file.read(&mut buffer[bytes..]){
+                Ok(0) => {
+                    return Err(Error::from(ErrorKind::UnexpectedEof));
+                }
+                Ok(n) => {
+                    bytes += n; 
+                } 
+                // retry
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}, 
+                Err(other) => {
+                    return Err(other);
+                }
+            };
         }
         
         Ok(buffer)
     }
 
-    pub fn write_page(&mut self, page: &Page, page_id: usize) -> Result<()>{        
-        let offset = page_id * PAGE_SIZE; 
-        self.file.seek(SeekFrom::Start(offset as u64))?; 
+    // Can only mutate page on disk if page is mutable!
+    pub fn write_page(&mut self, page: &mut Page, page_id: u64) -> Result<()>{
+        if page_id > u64::MAX/(PAGE_SIZE as u64) {
+            return Err(Error::from(ErrorKind::NotSeekable));
+        }        
 
-        let mut bytes = 0;
+        let offset = page_id * (PAGE_SIZE as u64); 
+        self.file.seek(SeekFrom::Start(offset))?; 
+
+        let mut bytes: usize = 0;
         while bytes < PAGE_SIZE{
-            let n = self.file.write(&page[bytes..])?; 
-            if n == 0{
-                return Err(Error::from(ErrorKind::WriteZero));
-            }
-            bytes += n as usize;
+            match self.file.write(&mut page[bytes..]){
+                Ok(0) => {
+                    return Err(Error::from(ErrorKind::WriteZero));
+                }
+                Ok(n) => {
+                    bytes += n; 
+                } 
+                // retry
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}, 
+                Err(other) => {
+                    return Err(other);
+                }
+            };
         }
 
         Ok(())
@@ -101,7 +126,7 @@ use super::*;
         
         for i in 0..256{
             page[0] = i as u8; 
-            manager.write_page(&page, i as usize);
+            manager.write_page(&mut page, i as u64);
         }
 
         let mut file = OpenOptions::new().create(true).read(true).write(true).open(filename).unwrap();
