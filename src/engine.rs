@@ -52,36 +52,95 @@ impl DiskManager{
 // Unit tests
 #[cfg(test)]
 mod disk_manager_tests{
-    use super::*; 
+    use std::fs;
+
+use super::*; 
     
     #[test]
     fn reads_correct_page(){
-
+        let filename = "reads_correct_page.txt";
         let mut page: [u8; 4096] = [5; PAGE_SIZE];
         {
-            let mut file = OpenOptions::new().create(true).write(true).open("disk_manager.txt").unwrap();
+            let mut file = OpenOptions::new().create(true).write(true).open(filename).unwrap();
             file.write(&mut page);
             file.flush(); 
         }
 
-        let mut manager = DiskManager::new("disk_manager.txt").unwrap();
+        let mut manager = DiskManager::new(filename).unwrap();
         let read_page = manager.read_page(0).unwrap();
 
         assert_eq!(read_page, page);
+        fs::remove_file(filename);
     }
 
     #[test]
     fn writes_correct_page(){
+        let filename = "writes_correct_page.txt";
         let mut page = [5; PAGE_SIZE];
         {
-            let mut manager = DiskManager::new("disk_manager.txt").unwrap();
+            let mut manager = DiskManager::new(filename).unwrap();
             manager.write_page(&mut page, 0).unwrap(); 
         }
 
-        let mut file = OpenOptions::new().create(true).read(true).write(true).open("disk_manager.txt").unwrap(); 
+        let mut file = OpenOptions::new().create(true).read(true).write(true).open(filename).unwrap(); 
         let mut buf = [0; PAGE_SIZE];
         file.read(&mut buf).unwrap();
         
         assert_eq!(buf, page);
+        
+        fs::remove_file(filename);
+    }
+
+    #[test]
+    fn multiple_correct_writes(){
+        let filename = "multiple_correct_writes.txt";
+
+        // Place marker at beginning of page
+        let mut page: [u8; PAGE_SIZE] = [0; PAGE_SIZE]; 
+        let mut manager = DiskManager::new(filename).unwrap();
+        
+        for i in 0..256{
+            page[0] = i as u8; 
+            manager.write_page(&page, i as usize);
+        }
+
+        let mut file = OpenOptions::new().create(true).read(true).write(true).open(filename).unwrap();
+        
+        let mut buf = [1; PAGE_SIZE];
+        
+        for i in (0..256).rev(){
+            page[0] = i as u8; 
+            file.seek(SeekFrom::Start((PAGE_SIZE *(i)) as u64)).unwrap();
+            file.read(&mut buf).unwrap();
+
+            assert_eq!(buf, page); 
+        }
+
+        fs::remove_file(filename);
+    }
+
+    #[test]
+    fn multiple_correct_reads(){
+        let filename = "multiple_correct_reads.txt";
+        let mut page: [u8; PAGE_SIZE] = [0; PAGE_SIZE];
+        let mut file = OpenOptions::new().create(true).write(true).open(filename).unwrap();
+        
+        for i in 0..256{
+            page[0] = i as u8; 
+            file.seek(SeekFrom::Start((i * PAGE_SIZE) as u64));
+            file.write(&mut page); 
+        }
+
+        let mut buf = [0; PAGE_SIZE];
+        let mut manager = DiskManager::new(filename).unwrap();
+        
+        for i in 0..256{
+            let buf = manager.read_page(i).unwrap();
+            page[0] = i as u8; 
+
+            assert_eq!(page, buf);
+        }
+
+        fs::remove_file(filename); 
     }
 }
