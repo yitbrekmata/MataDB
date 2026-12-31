@@ -182,15 +182,16 @@ impl BufferPoolManager{
             return Ok(self.pool[pool_index].clone());
         }
 
-        // If this fails, nothing else should run
-        let new_page = self.disk_manager.read_page(page_id)?;
         // Find the first page that is eligible for eviction
         let evicted_index = match self.eviction_algorithm.victim(&self.pool){
             Some(index) => index,
             None => return Err(Error::from(ErrorKind::StorageFull))
         }; 
+
+        // If this fails, nothing else should run
+        let new_page = self.disk_manager.read_page(page_id)?;
         
-        self.flush_frame(evicted_index).map_err(|err| {
+        self.flush_frame(evicted_index, true).map_err(|err| {
             err.io_error.unwrap_or_else(|| Error::new(
                 ErrorKind::WouldBlock, "frame is currently borrowed"
             ))
@@ -210,7 +211,7 @@ impl BufferPoolManager{
     }
 
     // Write a resident frame, leaving it dirty if borrowing or writing fails.
-    fn flush_frame(&mut self, pool_index: usize) -> std::result::Result<(), FlushError>{
+    fn flush_frame(&mut self, pool_index: usize, sync: bool) -> std::result::Result<(), FlushError>{
         let frame = &self.pool[pool_index];
         let mut dirty = frame.dirty.try_borrow_mut().map_err(|_| FlushError{
             io_error: None, blocked_by_borrow: true
@@ -228,9 +229,12 @@ impl BufferPoolManager{
             io_error: Some(e), blocked_by_borrow: false
         })?;
 
-        self.disk_manager.flush_buffer().map_err(|e| FlushError{
-            io_error: Some(e), blocked_by_borrow: false
-        })?; 
+        if sync{
+            self.disk_manager.flush_buffer().map_err(|e| FlushError{
+                io_error: Some(e), blocked_by_borrow: false
+            })?;             
+        }
+
 
         *dirty = false;
         Ok(())
@@ -242,10 +246,12 @@ impl BufferPoolManager{
         let mut err = FlushError{io_error: None, blocked_by_borrow: false}; 
         let mut is_error = false; 
         for pool_index in 0..POOL_CAPACITY{
+            // Sync on the last page
+            let sync = pool_index == POOL_CAPACITY - 1; 
             if self.pool_fsm.contains(&pool_index){
                 continue
             }
-            if let Err(frame_error) = self.flush_frame(pool_index){
+            if let Err(frame_error) = self.flush_frame(pool_index,sync){
                 is_error = true;
                 err.blocked_by_borrow = err.blocked_by_borrow | frame_error.blocked_by_borrow;
                 if err.io_error.is_none(){
@@ -580,17 +586,17 @@ mod buffer_pool_tests{
             let index = manager.pool_map[&0];
             manager.disk_manager.file = File::open(&manager.filename).unwrap();
             let guard = page.read();
-            manager.flush_frame(index).unwrap();
+            manager.flush_frame(index, true).unwrap();
             drop(guard);
 
             page.write().fill(9);
-            let error = manager.flush_frame(index).unwrap_err();
+            let error = manager.flush_frame(index, true).unwrap_err();
             assert!(error.io_error.is_some());
             assert!(!error.blocked_by_borrow);
             assert!(*page.dirty.borrow());
 
             manager.disk_manager = DiskManager::new(&manager.filename).unwrap();
-            manager.flush_frame(index).unwrap();
+            manager.flush_frame(index, true).unwrap();
             assert!(!*page.dirty.borrow());
             assert_eq!(manager.disk_manager.read_page(0).unwrap(), [9; PAGE_SIZE]);
         });
@@ -606,6 +612,26 @@ mod buffer_pool_tests{
             assert!(!manager.pool_map.contains_key(&0));
             assert_eq!(manager.disk_manager.read_page(0).unwrap(), [9; PAGE_SIZE]);
             assert_eq!(*manager.fetch_page(0).unwrap().read(), [9; PAGE_SIZE]);
+        });
+    }
+
+    #[test]
+    fn failed_eviction_write_preserves_pool(){
+        with_pool("failed_eviction_write", |mut manager| {
+            manager.fetch_page(0).unwrap().write().fill(9);
+            for id in 1..POOL_CAPACITY as u64{ drop(manager.fetch_page(id).unwrap()); }
+            let state = (manager.pool_map.clone(), manager.pool_fsm.clone(), manager.eviction_algorithm.list.clone());
+            manager.disk_manager.file = File::open(&manager.filename).unwrap();
+            assert!(manager.fetch_page(POOL_CAPACITY as u64).is_err());
+            assert_eq!((manager.pool_map.clone(), manager.pool_fsm.clone(), manager.eviction_algorithm.list.clone()), state);
+            let page = manager.fetch_page(0).unwrap();
+            assert!(*page.dirty.borrow());
+            assert_eq!(*page.read(), [9; PAGE_SIZE]);
+            drop(page);
+            manager.disk_manager = DiskManager::new(&manager.filename).unwrap();
+            drop(manager.fetch_page(POOL_CAPACITY as u64).unwrap());
+            assert!(!manager.pool_map.contains_key(&0));
+            assert_eq!(manager.disk_manager.read_page(0).unwrap(), [9; PAGE_SIZE]);
         });
     }
 
