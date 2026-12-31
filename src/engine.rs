@@ -133,6 +133,11 @@ impl PoolElement{
     }
 }
 
+#[derive(Debug)]
+struct FlushError{
+    io_error: Option<Error>, 
+    blocked_by_borrow: bool
+}
 struct BufferPoolManager{
     pool: [Rc<PoolElement>; POOL_CAPACITY],
     disk_manager: DiskManager,
@@ -155,7 +160,6 @@ impl BufferPoolManager{
     }
 
     pub fn fetch_page(&mut self, page_id: u64) -> Result<Rc<PoolElement>>{
-
         if self.pool_map.contains_key(&page_id){
             let pool_index = *self.pool_map.get(&page_id).unwrap(); 
             return Ok(self.pool[pool_index].clone());
@@ -183,19 +187,14 @@ impl BufferPoolManager{
             None => return Err(Error::from(ErrorKind::StorageFull))
         }; 
         
-        {
-            let mut evicted_page = &mut self.pool[evicted_index]; 
-            let page_id = evicted_page.page_id; 
-
-            // If this fails, no state has been changed yet so it's OK
-            if *evicted_page.dirty.borrow(){
-                self.disk_manager.write_page(&mut evicted_page.write(), page_id)?;
-                self.disk_manager.flush_buffer();
-            }
-
-            self.pool_map.remove(&evicted_page.page_id);
-            self.pool_fsm.insert(evicted_index);
-        }
+        self.flush_frame(evicted_index).map_err(|err| {
+            err.io_error.unwrap_or_else(|| Error::new(
+                ErrorKind::WouldBlock, "frame is currently borrowed"
+            ))
+        })?;
+        self.disk_manager.flush_buffer();
+        self.pool_map.remove(&self.pool[evicted_index].page_id);
+        self.pool_fsm.insert(evicted_index);
         // Insert new page 
         self.pool[evicted_index] = Rc::new(PoolElement::new(new_page, page_id)); 
         
@@ -205,15 +204,65 @@ impl BufferPoolManager{
 
         return Ok(self.pool[evicted_index].clone());
     }
-}
 
-impl Drop for BufferPoolManager{
-    fn drop(&mut self) {
-        for (page_id, pool_index) in self.pool_map.iter(){
-            self.disk_manager.write_page(&mut self.pool[*pool_index].write(), *page_id); 
+    // Write a resident frame, leaving it dirty if borrowing or writing fails.
+    fn flush_frame(&mut self, pool_index: usize) -> std::result::Result<(), FlushError>{
+        let frame = &self.pool[pool_index];
+        let mut dirty = frame.dirty.try_borrow_mut().map_err(|_| FlushError{
+            io_error: None, blocked_by_borrow: true
+        })?;
+
+        if !*dirty{
+            return Ok(());
         }
 
+        let mut page = frame.page.try_borrow_mut().map_err(|_| FlushError{
+            io_error: None, blocked_by_borrow: true
+        })?;
+
+        self.disk_manager.write_page(&mut page, frame.page_id).map_err(|e| FlushError{
+            io_error: Some(e), blocked_by_borrow: false
+        })?;
+
+        *dirty = false;
+        Ok(())
+    }
+
+    // Allows for client to periodically flush dirty pages
+    // Prefered to relying on drop since errors can be caught
+    pub fn flush(&mut self) -> std::result::Result<(), FlushError>{
+        let mut err = FlushError{io_error: None, blocked_by_borrow: false}; 
+        let mut is_error = false; 
+        for pool_index in 0..POOL_CAPACITY{
+            if self.pool_fsm.contains(&pool_index){
+                continue
+            }
+            if let Err(frame_error) = self.flush_frame(pool_index){
+                is_error = true;
+                err.blocked_by_borrow = err.blocked_by_borrow | frame_error.blocked_by_borrow;
+                if err.io_error.is_none(){
+                    err.io_error = frame_error.io_error;
+                }
+            }
+        }
+        
+        // Tell disk manager to flush everything to disk
         self.disk_manager.flush_buffer();
+
+        if is_error{
+            return Err(err);
+        }
+
+        Ok(())
+    }
+}
+
+// Attemps to flush dirty pages on shutdown
+impl Drop for BufferPoolManager{
+    fn drop(&mut self) {
+        if let Err(e) = self.flush(){
+            eprintln!("buffer pool manager shutdown flush failed {:?}", e)
+        }
     }
 }
 
@@ -493,6 +542,52 @@ mod buffer_pool_tests{
         drop(file);
         test(manager);
         cleanup(test_name);
+    }
+
+    #[test]
+    fn flush_retries_borrowed_frames_and_cleans_successful_writes(){
+        with_pool("flush_retry", |mut manager| {
+            let first = manager.fetch_page(0).unwrap();
+            let second = manager.fetch_page(1).unwrap();
+            let mut guard = first.write();
+            guard.fill(9);
+            second.write().fill(10);
+
+            let error = manager.flush().unwrap_err();
+            assert!(error.blocked_by_borrow);
+            assert!(error.io_error.is_none());
+            assert!(*first.dirty.borrow());
+            assert!(!*second.dirty.borrow());
+            assert_eq!(manager.disk_manager.read_page(1).unwrap(), [10; PAGE_SIZE]);
+
+            drop(guard);
+            manager.flush().unwrap();
+            assert!(!*first.dirty.borrow());
+            assert_eq!(manager.disk_manager.read_page(0).unwrap(), [9; PAGE_SIZE]);
+        });
+    }
+
+    #[test]
+    fn flush_frame_keeps_failed_writes_dirty_and_skips_clean_frames(){
+        with_pool("flush_frame_error", |mut manager| {
+            let page = manager.fetch_page(0).unwrap();
+            let index = manager.pool_map[&0];
+            manager.disk_manager.file = File::open(&manager.filename).unwrap();
+            let guard = page.read();
+            manager.flush_frame(index).unwrap();
+            drop(guard);
+
+            page.write().fill(9);
+            let error = manager.flush_frame(index).unwrap_err();
+            assert!(error.io_error.is_some());
+            assert!(!error.blocked_by_borrow);
+            assert!(*page.dirty.borrow());
+
+            manager.disk_manager = DiskManager::new(&manager.filename).unwrap();
+            manager.flush_frame(index).unwrap();
+            assert!(!*page.dirty.borrow());
+            assert_eq!(manager.disk_manager.read_page(0).unwrap(), [9; PAGE_SIZE]);
+        });
     }
 
     #[test]
