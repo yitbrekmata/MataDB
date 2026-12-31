@@ -175,15 +175,13 @@ impl BufferPoolManager{
             return Ok(self.pool[pool_index].clone());
         }
 
-
+        // If this fails, nothing else should run
+        let new_page = self.disk_manager.read_page(page_id)?;
         // Find the first page that is eligible for eviction
         let evicted_index = match self.eviction_algorithm.evict(&self.pool){
             Some(index) => index,
             None => return Err(Error::from(ErrorKind::StorageFull))
         }; 
-
-        // If this fails, nothing else should run
-        let new_page = self.disk_manager.read_page(page_id)?;
         
         {
             let mut evicted_page = &mut self.pool[evicted_index]; 
@@ -485,5 +483,103 @@ mod buffer_pool_tests{
         let err = buffer_pool_manager.fetch_page(page_ids[POOL_CAPACITY]).unwrap_err(); 
         assert_eq!(err.kind(), ErrorKind::StorageFull); 
         cleanup("test_overflow_pool");
+    }
+
+    fn with_pool(test_name: &str, test: impl FnOnce(BufferPoolManager)){
+        let (mut file, manager) = init(test_name);
+        file.set_len(0).unwrap();
+        file.write_all(&vec![7; (POOL_CAPACITY + 2) * PAGE_SIZE]).unwrap();
+        file.write_all(&[8; PAGE_SIZE / 2]).unwrap();
+        drop(file);
+        test(manager);
+        cleanup(test_name);
+    }
+
+    #[test]
+    fn dirty_eviction_persists_before_shutdown(){
+        with_pool("dirty_eviction", |mut manager| {
+            manager.fetch_page(0).unwrap().write().fill(9);
+            for id in 1..=POOL_CAPACITY as u64{
+                drop(manager.fetch_page(id).unwrap());
+            }
+            assert!(!manager.pool_map.contains_key(&0));
+            assert_eq!(manager.disk_manager.read_page(0).unwrap(), [9; PAGE_SIZE]);
+            assert_eq!(*manager.fetch_page(0).unwrap().read(), [9; PAGE_SIZE]);
+        });
+    }
+
+    #[test]
+    fn failed_fetch_preserves_pool(){
+        for full in [false, true]{
+            for (id, kind) in [((POOL_CAPACITY + 3) as u64, ErrorKind::UnexpectedEof),
+                ((POOL_CAPACITY + 2) as u64, ErrorKind::UnexpectedEof),
+                (u64::MAX / PAGE_SIZE as u64 + 1, ErrorKind::NotSeekable)]{
+                with_pool("failed_fetch", |mut manager| {
+                    let count = if full { POOL_CAPACITY } else { 1 };
+                    for id in 0..count as u64{
+                        drop(manager.fetch_page(id).unwrap());
+                    }
+                    let map = manager.pool_map.clone();
+                    let free = manager.pool_fsm.clone();
+                    let queue = manager.eviction_algorithm.list.clone();
+                    assert_eq!(manager.fetch_page(id).unwrap_err().kind(), kind);
+                    assert_eq!(manager.pool_map, map);
+                    assert_eq!(manager.pool_fsm, free);
+                    assert_eq!(manager.eviction_algorithm.list, queue, "page {id}, full={full}");
+                    for id in 0..=count as u64{
+                        assert_eq!(*manager.fetch_page(id).unwrap().read(), [7; PAGE_SIZE]);
+                    }
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_fetch_shares_page_when_pool_is_pinned(){
+        with_pool("repeated_fetch", |mut manager| {
+            let pages: Vec<_> = (0..POOL_CAPACITY as u64)
+                .map(|id| manager.fetch_page(id).unwrap()).collect();
+            let cached = manager.fetch_page(0).unwrap();
+            assert!(Rc::ptr_eq(&pages[0], &cached));
+            cached.write().fill(9);
+            assert_eq!(*pages[0].read(), [9; PAGE_SIZE]);
+            assert_eq!(manager.pool_map.len(), POOL_CAPACITY);
+            assert!(manager.pool_fsm.is_empty());
+            assert_eq!(manager.eviction_algorithm.size(), POOL_CAPACITY);
+        });
+    }
+
+    #[test]
+    fn eviction_waits_for_last_handle_and_preserves_pinned_pages(){
+        with_pool("release_pins", |mut manager| {
+            let mut pages: Vec<_> = (0..POOL_CAPACITY as u64)
+                .map(|id| manager.fetch_page(id).unwrap()).collect();
+            let last = pages[1].clone();
+            drop(pages.remove(1));
+            assert_eq!(manager.fetch_page(POOL_CAPACITY as u64).unwrap_err().kind(), ErrorKind::StorageFull);
+            drop(last);
+            assert_eq!(*manager.fetch_page(POOL_CAPACITY as u64).unwrap().read(), [7; PAGE_SIZE]);
+            assert!(!manager.pool_map.contains_key(&1));
+            for (id, page) in (0..POOL_CAPACITY as u64).filter(|id| *id != 1).zip(&pages){
+                assert!(Rc::ptr_eq(page, &manager.fetch_page(id).unwrap()));
+                assert_eq!(*page.read(), [7; PAGE_SIZE]);
+            }
+        });
+    }
+
+    #[test]
+    fn shutdown_persists_dirty_pages_with_or_without_pins(){
+        for pinned in [false, true]{
+            with_pool("shutdown_persists", |mut manager| {
+                let mut pages: Vec<_> = (0..3).map(|id| manager.fetch_page(id).unwrap()).collect();
+                for (id, page) in pages.iter().enumerate(){ page.write().fill(10 + id as u8); }
+                if !pinned { pages.clear(); }
+                let filename = manager.filename.clone();
+                drop(manager);
+                let mut disk = DiskManager::new(&filename).unwrap();
+                for id in 0..3{ assert_eq!(disk.read_page(id).unwrap(), [10 + id as u8; PAGE_SIZE]); }
+                assert_eq!(disk.read_page(3).unwrap(), [7; PAGE_SIZE]);
+            });
+        }
     }
 }
