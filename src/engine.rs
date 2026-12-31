@@ -120,6 +120,7 @@ struct PoolElement{
     dirty: RefCell<bool>
 }
 
+// NOTE: May panic on conflicting reads and writes. 
 impl PoolElement{
     pub fn new(page: Page, page_id: u64) -> Self{
         Self { page: RefCell::new(page), page_id: page_id, dirty: RefCell::new(false)}
@@ -246,12 +247,10 @@ impl BufferPoolManager{
         let mut err = FlushError{io_error: None, blocked_by_borrow: false}; 
         let mut is_error = false; 
         for pool_index in 0..POOL_CAPACITY{
-            // Sync on the last page
-            let sync = pool_index == POOL_CAPACITY - 1; 
             if self.pool_fsm.contains(&pool_index){
                 continue
             }
-            if let Err(frame_error) = self.flush_frame(pool_index,sync){
+            if let Err(frame_error) = self.flush_frame(pool_index,false){
                 is_error = true;
                 err.blocked_by_borrow = err.blocked_by_borrow | frame_error.blocked_by_borrow;
                 if err.io_error.is_none(){
@@ -259,7 +258,14 @@ impl BufferPoolManager{
                 }
             }
         }
-        
+
+        if let Err(e) = self.disk_manager.flush_buffer(){
+            is_error = true; 
+            if err.io_error.is_none(){
+                err.io_error = Some(e);
+            }
+        };
+
 
         if is_error{
             return Err(err);
