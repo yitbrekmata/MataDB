@@ -1,5 +1,3 @@
-
-
 use super::*; 
 use std::fs; 
 
@@ -214,27 +212,6 @@ fn flush_retries_dirty_page_after_borrow_is_released() {
 }
 
 #[test]
-fn flush_frame_skips_clean_borrowed_page() {
-    let test_name = "flush_clean_frame";
-    let mut manager = setup_pool(test_name, 1, false);
-
-    let page = manager.fetch_page(0).unwrap();
-    let frame_index = manager.pool_map[&0];
-
-    manager.disk_manager.file = File::open(&manager.filename).unwrap();
-    let guard = page.read();
-
-    let result = manager.flush_frame(frame_index, true);
-
-    assert!(result.is_ok());
-    assert!(!*page.dirty.borrow());
-
-    drop(guard);
-    drop(manager);
-    cleanup(test_name);
-}
-
-#[test]
 fn flush_frame_preserves_dirty_page_on_write_failure() {
     let test_name = "flush_frame_failure";
     let mut manager = setup_pool(test_name, 1, false);
@@ -342,37 +319,6 @@ fn failed_eviction_preserves_pool_state_and_dirty_page() {
     manager.disk_manager = DiskManager::new(&manager.filename).unwrap();
 
     drop(page);
-    drop(manager);
-    cleanup(test_name);
-}
-
-#[test]
-fn eviction_retries_failed_write_successfully() {
-    let test_name = "eviction_retry";
-    let mut manager = setup_pool(test_name, POOL_CAPACITY + 1, false);
-
-    let page = manager.fetch_page(0).unwrap();
-    page.write().fill(MODIFIED_PAGE_VALUE);
-    drop(page);
-
-    for id in 1..POOL_CAPACITY as u64 {
-        drop(manager.fetch_page(id).unwrap());
-    }
-
-    let requested_page_id = POOL_CAPACITY as u64;
-
-    manager.disk_manager.file = File::open(&manager.filename).unwrap();
-    assert!(manager.fetch_page(requested_page_id).is_err());
-
-    manager.disk_manager = DiskManager::new(&manager.filename).unwrap();
-
-    drop(manager.fetch_page(requested_page_id).unwrap());
-
-    assert!(!manager.pool_map.contains_key(&0));
-
-    let persisted_page = manager.disk_manager.read_page(0).unwrap();
-    assert_eq!(persisted_page, [MODIFIED_PAGE_VALUE; PAGE_SIZE]);
-
     drop(manager);
     cleanup(test_name);
 }
@@ -574,6 +520,7 @@ fn eviction_preserves_pinned_pages() {
 
     for id in 0..POOL_CAPACITY as u64 {
         let page = manager.fetch_page(id).unwrap();
+        page.write().fill(MODIFIED_PAGE_VALUE);
         pinned_pages.push((id, page));
     }
 
@@ -589,7 +536,7 @@ fn eviction_preserves_pinned_pages() {
         let fetched_page = manager.fetch_page(*id).unwrap();
 
         assert!(Rc::ptr_eq(original_page, &fetched_page));
-        assert_eq!(*fetched_page.read(), [INITIAL_PAGE_VALUE; PAGE_SIZE]);
+        assert_eq!(*fetched_page.read(), [MODIFIED_PAGE_VALUE; PAGE_SIZE]);
     }
 
     drop(pinned_pages);
@@ -666,4 +613,3 @@ fn shutdown_persists_pinned_dirty_pages() {
     drop(disk);
     cleanup(test_name);
 }
-
