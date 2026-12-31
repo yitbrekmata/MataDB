@@ -79,8 +79,8 @@ impl DiskManager{
         Ok(())
     }
 
-    pub fn flush_buffer(&mut self){
-        self.file.flush(); 
+    pub fn flush_buffer(&mut self)-> Result<()>{
+        self.file.sync_all()
     }
 }
 
@@ -97,16 +97,19 @@ impl FifoAlgorithm{
         self.list.insert(0, entry);
     }
 
-    pub fn evict(&mut self, pool : &[Rc<PoolElement>]) -> Option<usize>{
-        for i in (0..self.list.len()).rev(){
-            let index = self.list[i]; 
+    pub fn victim(&self, pool: &[Rc<PoolElement>]) -> Option<usize>{
+        for &index in self.list.iter().rev(){
             if Rc::strong_count(&pool[index]) == 1{
-                self.list.remove(i); 
-                return Some(index); 
+                return Some(index);
             }
         }
-
         None
+    }
+
+    pub fn remove(&mut self, frame_index: usize){
+        if let Some(position) = self.list.iter().position(|&index| index == frame_index){
+            self.list.remove(position);
+        }
     }
 }
 
@@ -182,7 +185,7 @@ impl BufferPoolManager{
         // If this fails, nothing else should run
         let new_page = self.disk_manager.read_page(page_id)?;
         // Find the first page that is eligible for eviction
-        let evicted_index = match self.eviction_algorithm.evict(&self.pool){
+        let evicted_index = match self.eviction_algorithm.victim(&self.pool){
             Some(index) => index,
             None => return Err(Error::from(ErrorKind::StorageFull))
         }; 
@@ -192,9 +195,10 @@ impl BufferPoolManager{
                 ErrorKind::WouldBlock, "frame is currently borrowed"
             ))
         })?;
-        self.disk_manager.flush_buffer();
         self.pool_map.remove(&self.pool[evicted_index].page_id);
         self.pool_fsm.insert(evicted_index);
+        self.eviction_algorithm.remove(evicted_index);
+
         // Insert new page 
         self.pool[evicted_index] = Rc::new(PoolElement::new(new_page, page_id)); 
         
@@ -224,6 +228,10 @@ impl BufferPoolManager{
             io_error: Some(e), blocked_by_borrow: false
         })?;
 
+        self.disk_manager.flush_buffer().map_err(|e| FlushError{
+            io_error: Some(e), blocked_by_borrow: false
+        })?; 
+
         *dirty = false;
         Ok(())
     }
@@ -246,8 +254,6 @@ impl BufferPoolManager{
             }
         }
         
-        // Tell disk manager to flush everything to disk
-        self.disk_manager.flush_buffer();
 
         if is_error{
             return Err(err);
