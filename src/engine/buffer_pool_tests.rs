@@ -13,7 +13,7 @@ fn shuffle_page_ids(page_ids: &mut [u64]){
     }
 }
 
-fn init(test_name: &str) -> (File, BufferPoolManager){
+fn init(test_name: &str) -> (File, BufferPoolManager<FifoAlgorithm>){
     let filename = std::env::temp_dir().join(format!(
         "{}-{}.db",
         test_name,
@@ -21,7 +21,7 @@ fn init(test_name: &str) -> (File, BufferPoolManager){
     ));
 
     let file = OpenOptions::new().create(true).write(true).append(true).open(&filename).unwrap();
-    let bpm = BufferPoolManager::new(&filename.to_str().unwrap()); 
+    let bpm = BufferPoolManager::new(&filename.to_str().unwrap(), FifoAlgorithm{list: Vec::new()}); 
     (file, bpm)
 }
 
@@ -109,7 +109,7 @@ fn setup_pool(
     test_name: &str,
     complete_pages: usize,
     incomplete_last_page: bool,
-) -> BufferPoolManager {
+) -> BufferPoolManager<FifoAlgorithm> {
     let (mut file, manager) = init(test_name);
 
     file.set_len(0).unwrap();
@@ -129,7 +129,7 @@ fn setup_pool(
 
 /// Fetches consecutive pages starting at page 0 without retaining
 /// any external handles to them.
-fn cache_unpinned_pages(manager: &mut BufferPoolManager, count: usize) {
+fn cache_unpinned_pages(manager: &mut BufferPoolManager<FifoAlgorithm>, count: usize) {
     for id in 0..count as u64 {
         drop(manager.fetch_page(id).unwrap());
     }
@@ -138,7 +138,7 @@ fn cache_unpinned_pages(manager: &mut BufferPoolManager, count: usize) {
 /// Verifies that a failed fetch returns the expected error without
 /// altering the pool's metadata or preventing subsequent valid fetches.
 fn assert_failed_fetch_preserves_pool(
-    manager: &mut BufferPoolManager,
+    manager: &mut BufferPoolManager<FifoAlgorithm>,
     requested_page_id: u64,
     expected_error: ErrorKind,
     cached_pages: usize,
@@ -453,7 +453,7 @@ fn repeated_fetch_returns_shared_page_when_pool_is_pinned() {
     assert!(Rc::ptr_eq(&pinned_pages[0], &cached_page));
     assert_eq!(manager.pool_map.len(), POOL_CAPACITY);
     assert!(manager.pool_fsm.is_empty());
-    assert_eq!(manager.eviction_algorithm.size(), POOL_CAPACITY);
+    assert_eq!(manager.eviction_algorithm.list.len(), POOL_CAPACITY);
 
     drop(cached_page);
     drop(pinned_pages);
@@ -612,4 +612,40 @@ fn shutdown_persists_pinned_dirty_pages() {
     drop(pinned_pages);
     drop(disk);
     cleanup(test_name);
+}
+
+#[test]
+fn fifo_victim_returns_oldest_evictable_without_removing_it(){
+    let mut fifo = FifoAlgorithm{list: Vec::new()};
+
+    for index in [2, 0, 1] {
+        fifo.cache(index);
+    }
+
+    assert_eq!(fifo.victim(|_| true), Some(2));
+    assert_eq!(fifo.victim(|index| index != 2), Some(0));
+    assert_eq!(fifo.list, vec![2, 0, 1]);
+}
+
+#[test]
+fn fifo_victim_returns_none_without_evictable_frames(){
+    let mut fifo = FifoAlgorithm{list: Vec::new()};
+
+    assert_eq!(fifo.victim(|_| true), None);
+
+    fifo.cache(0);
+
+    assert_eq!(fifo.victim(|_| false), None);
+}
+
+#[test]
+fn fifo_access_does_not_change_eviction_order(){
+    let mut fifo = FifoAlgorithm{list: Vec::new()};
+
+    fifo.cache(0);
+    fifo.cache(1);
+    fifo.access(0);
+
+    assert_eq!(fifo.victim(|_| true), Some(0));
+    assert_eq!(fifo.list, vec![0, 1]);
 }

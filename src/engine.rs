@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{SeekFrom, Read, Write, Seek, Result, Error, ErrorKind};
 use std::fs::{File, OpenOptions};
+use std::iter;
 use std::ops::{Drop};
 use std::rc::Rc;
 use std::cell::{Ref, RefCell, RefMut};
@@ -84,32 +85,38 @@ impl DiskManager{
     }
 }
 
+trait EvictionAlgorithm{
+    fn cache(&mut self, index: usize);
+    
+    fn evict(&mut self, index: usize);
+
+    // Records a cache hit on a resident frame
+    fn access(&mut self, index: usize);
+
+    // Returns the next frame to evict without removing it
+    fn victim(&mut self, is_evictable: impl Fn(usize) -> bool) -> Option<usize>;
+}
+
 struct FifoAlgorithm{
     list: Vec<usize>
 }
 
-impl FifoAlgorithm{
-    pub fn size(&self) -> usize{
-        self.list.len()
+impl EvictionAlgorithm for FifoAlgorithm{
+    fn cache(&mut self, index: usize){
+        self.list.push(index);
     }
 
-    pub fn enter_cache(&mut self, entry: usize){
-        self.list.insert(0, entry);
-    }
-
-    pub fn victim(&self, pool: &[Rc<PoolElement>]) -> Option<usize>{
-        for &index in self.list.iter().rev(){
-            if Rc::strong_count(&pool[index]) == 1{
-                return Some(index);
-            }
-        }
-        None
-    }
-
-    pub fn remove(&mut self, frame_index: usize){
-        if let Some(position) = self.list.iter().position(|&index| index == frame_index){
+    fn evict(&mut self, index: usize) {
+        if let Some(position) = self.list.iter().position(|&elem| elem == index){
             self.list.remove(position);
         }
+    }
+    
+    // FIFO ignores hits
+    fn access(&mut self, _index: usize){}
+
+    fn victim(&mut self, is_evictable: impl Fn(usize) -> bool) -> Option<usize>{
+        self.list.iter().copied().find(|&index| is_evictable(index))
     }
 }
 
@@ -142,23 +149,23 @@ struct FlushError{
     io_error: Option<Error>, 
     blocked_by_borrow: bool
 }
-struct BufferPoolManager{
+struct BufferPoolManager<T: EvictionAlgorithm>{
     pool: [Rc<PoolElement>; POOL_CAPACITY],
     disk_manager: DiskManager,
     pool_map: HashMap<u64, usize>,
     pool_fsm: HashSet<usize>,
-    eviction_algorithm: FifoAlgorithm,
+    eviction_algorithm: T,
     filename: String
 }
 
-impl BufferPoolManager{   
-    pub fn new(filename: &str) -> Self{
+impl<T: EvictionAlgorithm> BufferPoolManager<T>{   
+    pub fn new(filename: &str, eviction_algorithm: T) -> Self{
         Self { 
             pool: std::array::from_fn(|_| Rc::new(PoolElement::new([0; PAGE_SIZE], 0))), 
             pool_map: HashMap::new(),
             pool_fsm: (0..POOL_CAPACITY).collect(),
             disk_manager: DiskManager::new(filename).unwrap(), 
-            eviction_algorithm: FifoAlgorithm { list: Vec::new() },
+            eviction_algorithm: eviction_algorithm,
             filename: String::from(filename)
         }
     }
@@ -166,6 +173,7 @@ impl BufferPoolManager{
     pub fn fetch_page(&mut self, page_id: u64) -> Result<Rc<PoolElement>>{
         if self.pool_map.contains_key(&page_id){
             let pool_index = *self.pool_map.get(&page_id).unwrap(); 
+            self.eviction_algorithm.access(pool_index);
             return Ok(self.pool[pool_index].clone());
         }
         
@@ -175,7 +183,7 @@ impl BufferPoolManager{
             let pool_index = *self.pool_fsm.iter().next().unwrap(); 
             self.pool[pool_index] = Rc::new(PoolElement::new(page, page_id)); 
 
-            self.eviction_algorithm.enter_cache(pool_index);
+            self.eviction_algorithm.cache(pool_index);
 
             self.pool_map.insert(page_id, pool_index);
             self.pool_fsm.remove(&pool_index); 
@@ -184,10 +192,9 @@ impl BufferPoolManager{
         }
 
         // Find the first page that is eligible for eviction
-        let evicted_index = match self.eviction_algorithm.victim(&self.pool){
-            Some(index) => index,
-            None => return Err(Error::from(ErrorKind::StorageFull))
-        }; 
+        let evicted_index = self.eviction_algorithm.victim(
+            &|index| Rc::strong_count(&self.pool[index]) == 1
+        ).ok_or_else(|| Error::from(ErrorKind::StorageFull))?;
 
         // If this fails, nothing else should run
         let new_page = self.disk_manager.read_page(page_id)?;
@@ -199,12 +206,12 @@ impl BufferPoolManager{
         })?;
         self.pool_map.remove(&self.pool[evicted_index].page_id);
         self.pool_fsm.insert(evicted_index);
-        self.eviction_algorithm.remove(evicted_index);
+        self.eviction_algorithm.evict(evicted_index);
 
         // Insert new page 
         self.pool[evicted_index] = Rc::new(PoolElement::new(new_page, page_id)); 
         
-        self.eviction_algorithm.enter_cache(evicted_index);
+        self.eviction_algorithm.cache(evicted_index);
         self.pool_map.insert(page_id, evicted_index); 
         self.pool_fsm.remove(&evicted_index);
 
@@ -276,7 +283,7 @@ impl BufferPoolManager{
 }
 
 // Attemps to flush dirty pages on shutdown
-impl Drop for BufferPoolManager{
+impl<T: EvictionAlgorithm> Drop for BufferPoolManager<T>{
     fn drop(&mut self) {
         if let Err(e) = self.flush(){
             eprintln!("buffer pool manager shutdown flush failed {:?}", e)
