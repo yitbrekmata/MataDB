@@ -440,3 +440,6 @@ mod disk_manager_tests;
 
 #[cfg(test)]
 mod buffer_pool_tests; 
+
+#[cfg(test)]
+mod lfu_test;
