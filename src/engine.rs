@@ -120,6 +120,149 @@ impl EvictionAlgorithm for FifoAlgorithm{
     }
 }
 
+struct LfuNode{
+    frequency: usize,
+    prev: Option<usize>,   // frame index, same bucket
+    next: Option<usize>
+}
+
+struct LfuBucket{
+    head: Option<usize>,   // oldest frame at this frequency
+    tail: Option<usize>,   // newest
+    prev_frequency: Option<usize>,
+    next_frequency: Option<usize>
+}
+
+struct LfuAlgorithm{
+    nodes: [Option<LfuNode>; POOL_CAPACITY],   // position = frame index
+    buckets: HashMap<usize, LfuBucket>,        // key = frequency
+    lowest_frequency: Option<usize>
+}
+
+impl LfuAlgorithm{
+    fn new() -> Self{
+        Self {
+            nodes: std::array::from_fn(|_| None),
+            buckets: HashMap::new(),
+            lowest_frequency: None
+        }
+    }
+
+    // Creates an empty bucket directly after prev_frequency, unless it already exists
+    fn add_bucket(&mut self, frequency: usize, prev_frequency: Option<usize>){
+        if self.buckets.contains_key(&frequency){
+            return;
+        }
+
+        let next_frequency = match prev_frequency{
+            Some(prev) => self.buckets[&prev].next_frequency,
+            None => self.lowest_frequency
+        };
+        self.set_next_frequency(prev_frequency, Some(frequency));
+        self.set_prev_frequency(next_frequency, Some(frequency));
+        self.buckets.insert(frequency, LfuBucket{
+            head: None, tail: None, prev_frequency, next_frequency
+        });
+    }
+
+    // Appends a frame to the newest end of an existing bucket
+    fn link(&mut self, index: usize, frequency: usize){
+        let bucket = self.buckets.get_mut(&frequency).expect("bucket must be added first");
+        let prev = bucket.tail.replace(index);
+        match prev{
+            Some(prev) => self.node_mut(prev).next = Some(index),
+            None => bucket.head = Some(index)
+        }
+        self.nodes[index] = Some(LfuNode{ frequency, prev, next: None });
+    }
+
+    // Removes a tracked frame, along with its bucket if that becomes empty
+    fn unlink(&mut self, index: usize){
+        let Some(LfuNode{ frequency, prev, next }) = self.nodes[index].take() else { return };
+
+        if let Some(prev) = prev{
+            self.node_mut(prev).next = next;
+        }
+        if let Some(next) = next{
+            self.node_mut(next).prev = prev;
+        }
+
+        let bucket = self.buckets.get_mut(&frequency).expect("linked frame has a bucket");
+        if prev.is_none(){
+            bucket.head = next;
+        }
+        if next.is_none(){
+            bucket.tail = prev;
+        }
+
+        if bucket.head.is_none(){
+            let (before, after) = (bucket.prev_frequency, bucket.next_frequency);
+            self.buckets.remove(&frequency);
+            self.set_next_frequency(before, after);
+            self.set_prev_frequency(after, before);
+        }
+    }
+
+    fn node_mut(&mut self, index: usize) -> &mut LfuNode{
+        self.nodes[index].as_mut().expect("linked frame has a node")
+    }
+
+    // A frequency of None refers to the front of the bucket list
+    fn set_next_frequency(&mut self, frequency: Option<usize>, next: Option<usize>){
+        match frequency.and_then(|key| self.buckets.get_mut(&key)){
+            Some(bucket) => bucket.next_frequency = next,
+            None => self.lowest_frequency = next
+        }
+    }
+
+    fn set_prev_frequency(&mut self, frequency: Option<usize>, prev: Option<usize>){
+        if let Some(bucket) = frequency.and_then(|key| self.buckets.get_mut(&key)){
+            bucket.prev_frequency = prev;
+        }
+    }
+}
+
+impl EvictionAlgorithm for LfuAlgorithm{
+    // Expects a frame that is not already tracked
+    fn cache(&mut self, index: usize){
+        self.add_bucket(1, None);
+        self.link(index, 1);
+    }
+
+    fn evict(&mut self, index: usize){
+        self.unlink(index);
+    }
+
+    fn access(&mut self, index: usize){
+        let Some(frequency) = self.nodes[index].as_ref().map(|node| node.frequency) else { return };
+
+        // Add the higher bucket first, while the current one still marks its position
+        self.add_bucket(frequency + 1, Some(frequency));
+        self.unlink(index);
+        self.link(index, frequency + 1);
+    }
+
+    fn victim(&mut self, is_evictable: impl Fn(usize) -> bool) -> Option<usize>{
+        let mut frequency = self.lowest_frequency;
+
+        while let Some(current_frequency) = frequency{
+            let bucket = &self.buckets[&current_frequency];
+            let mut frame = bucket.head;
+
+            while let Some(index) = frame{
+                if is_evictable(index){
+                    return Some(index);
+                }
+                frame = self.nodes[index].as_ref().expect("linked frame has a node").next;
+            }
+
+            frequency = bucket.next_frequency;
+        }
+
+        None
+    }
+}
+
 #[derive(Clone, Debug)]
 struct PoolElement{
     page: RefCell<Page>, 
